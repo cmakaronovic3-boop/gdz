@@ -61,10 +61,19 @@ def children(path, html):
         url = urlparse(urljoin(SITE + path, href))
         p = url.path
         if url.netloc == "gdz.ru" and p.startswith(path) and p != path:
-            out.setdefault(p, text or p.rstrip("/").split("/")[-1])
-    depth = path.count("/") + 1
-    near = {p: t for p, t in out.items() if p.count("/") == depth}
-    return list((near or out).items())
+            slug = p.rstrip("/").split("/")[-1]
+            text = " ".join(text.split())
+            if not out.get(p) or (out[p] == slug and text):
+                out[p] = text or slug
+    depth = path.count("/")
+    if depth >= 4:  # учебник: берём все номера и разделы, ничего не отсекаем
+        return list(out.items())
+    near = {p: t for p, t in out.items() if p.count("/") == depth + 1}
+    for p, t in out.items():  # то, что есть только в глубине, тоже не теряем
+        parent = "/".join(p.split("/")[:depth + 1]) + "/"
+        if parent not in near and p != parent:  # раздела нет: сама ссылка
+            near[p] = t
+    return list(near.items())
 
 
 _dots, _round = {}, []
@@ -120,7 +129,7 @@ def paint(widget, text, color):
     flat = [v for x, y in points for v in (left + x * cell, bottom + y * cell)]
     with widget.canvas.after:
         Color(*color)
-        Point(points=flat, pointsize=cell * 0.48, texture=round_texture())
+        Point(points=flat, pointsize=cell * 0.42, texture=round_texture())
     return h * cell
 
 
@@ -180,15 +189,18 @@ class Item(Button):
                          background_normal="", background_down="",
                          background_color=BLACK, **kw)
         self.caption = text
-        self.bind(pos=self.draw, size=self.draw, state=self.draw)
+        # рисуем после раскладки, иначе кнопки наезжают друг на друга
+        redraw = Clock.create_trigger(self.draw, -1)
+        self.bind(pos=redraw, size=redraw, state=redraw)
         self.bind(on_release=lambda *_: action())
 
     def draw(self, *_):
         down = self.state == "down"
         self.background_color = WHITE if down else (0.09, 0.09, 0.09, 1)
         need = paint(self, self.caption, BLACK if down else WHITE) + dp(12)
-        if need > self.height:
-            self.height = need
+        height = max(dp(56), need)
+        if abs(height - self.height) > 1:
+            self.height = height
 
 
 class Page:
@@ -316,8 +328,9 @@ class GDZ(App):
         self.add_batch(found)
 
     def add_batch(self, found):
-        # в учебнике бывает больше тысячи номеров: показываем по 40
-        queue, rest = iter(found[:40]), found[40:]
+        # учебники показываем все, тысячи номеров по 100
+        limit = 100 if len(found) > 150 else len(found)
+        queue, rest = iter(found[:limit]), found[limit:]
 
         def add_next(dt):
             # по одной кнопке за кадр-два: список не создаётся разом
