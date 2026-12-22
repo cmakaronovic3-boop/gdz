@@ -252,11 +252,12 @@ class GDZ(App):
         self.path, self.job, self.token = "/", None, 0
         root = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(8))
         root.add_widget(Dots())
-        self.search = TextInput(hint_text="Поиск в списке", multiline=False,
+        self.search = TextInput(hint_text="Номер или название", multiline=False,
                                 size_hint_y=None, height=dp(46),
                                 background_color=(0.12, 0.12, 0.12, 1),
                                 foreground_color=WHITE, cursor_color=WHITE)
         self.search.bind(text=lambda *_: self.render())
+        self.search.bind(on_text_validate=self.open_first)
         root.add_widget(self.search)
         self.status = DotLabel()
         root.add_widget(self.status)
@@ -283,22 +284,49 @@ class GDZ(App):
 
     def show(self, items):
         self.items = items
+        numbers = sum(t.isdigit() for _, t in items) > len(items) / 2
+        self.search.input_type = "number" if numbers else "text"
         self.search.text = ""
         self.render()
+
+    def matches(self):
+        query = self.search.text.strip().lower()
+        found = [i for i in self.items if query in i[1].lower()]
+        if query:  # точное совпадение первым, потом начинающиеся с запроса
+            found.sort(key=lambda i: (i[1].lower() != query,
+                                      not i[1].lower().startswith(query)))
+        return found
+
+    def open_first(self, *_):
+        found = self.matches()
+        if self.search.text.strip() and found:
+            self.go(found[0][0])
+
+    def more(self, button, queue):
+        self.box.remove_widget(button)
+        self.add_batch(queue)
 
     def render(self):
         if self.job:
             self.job.cancel()
         self.box.clear_widgets()
         self.scroll.scroll_y = 1
-        query = self.search.text.lower()
-        queue = iter([i for i in self.items if query in i[1].lower()])
-        self.status.show("")
+        found = self.matches()
+        self.status.show("" if found else "Ничего не найдено")
+        self.add_batch(found)
+
+    def add_batch(self, found):
+        # в учебнике бывает больше тысячи номеров: показываем по 40
+        queue, rest = iter(found[:40]), found[40:]
 
         def add_next(dt):
             # по одной кнопке за кадр-два: список не создаётся разом
             item = next(queue, None)
             if item is None:
+                if rest:
+                    more = Item("Показать ещё", lambda: self.more(more, rest))
+                    more.opacity = 1
+                    self.box.add_widget(more)
                 return False
             path, text = item
             widget = Item(text, lambda: self.go(path))
