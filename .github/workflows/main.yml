@@ -13,6 +13,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y zip unzip autoconf automake libtool libtool-bin pkg-config zlib1g-dev libncurses5-dev libffi-dev libssl-dev cmake
           pip install buildozer cython==0.29.36 setuptools
-      - run: buildozer -v android debug
+      - run: |
+          # first pass only downloads the SDK; buildozer would pick a preview build-tools
+          buildozer android debug || true
+          SDK=$HOME/.buildozer/android/platform/android-sdk
+          yes | $SDK/tools/bin/sdkmanager --sdk_root=$SDK "build-tools;34.0.0"
+          buildozer -v android debug
       - uses: actions/upload-artifact@v4
         with: {name: gdz-apk, path: bin/*.apk}
