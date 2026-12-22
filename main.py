@@ -10,12 +10,14 @@ import certifi
 from kivy.animation import Animation
 from kivy.app import App
 from kivy.clock import Clock, mainthread
+from kivy.core.text import Label as CoreLabel
 from kivy.core.window import Window
-from kivy.graphics import Color, Ellipse
+from kivy.graphics import (ClearBuffers, ClearColor, Color, Ellipse, Fbo,
+                           Point, Rectangle)
+from kivy.graphics.texture import Texture
 from kivy.metrics import dp
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
-from kivy.uix.label import Label
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.textinput import TextInput
 from kivy.uix.widget import Widget
@@ -65,15 +67,75 @@ def children(path, html):
     return list((near or out).items())
 
 
-def open_url(url):
-    if platform == "android":
-        from jnius import autoclass
-        Intent = autoclass("android.content.Intent")
-        Uri = autoclass("android.net.Uri")
-        activity = autoclass("org.kivy.android.PythonActivity").mActivity
-        activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-    else:
-        webbrowser.open(url)
+_dots, _round = {}, []
+
+
+def round_texture():
+    if not _round:
+        n = 32
+        data = bytearray()
+        for y in range(n):
+            for x in range(n):
+                d = ((x - 15.5) ** 2 + (y - 15.5) ** 2) ** 0.5
+                data += bytes((255, 255, 255, int(max(0, min(1, 15.5 - d)) * 255)))
+        tex = Texture.create(size=(n, n), colorfmt="rgba")
+        tex.blit_buffer(bytes(data), colorfmt="rgba", bufferfmt="ubyte")
+        _round.append(tex)
+    return _round[0]
+
+
+def text_dots(text, wrap):
+    """Превращает любой текст в сетку точек: (точки, ширина, высота)."""
+    if (text, wrap) not in _dots:
+        label = CoreLabel(text=text, font_size=16, halign="center")
+        label.refresh()
+        if label.texture.width > wrap:
+            label = CoreLabel(text=text, font_size=16, halign="center",
+                              text_size=(wrap, None))
+            label.refresh()
+        w, h = label.texture.size
+        fbo = Fbo(size=(w, h))
+        with fbo:
+            ClearColor(0, 0, 0, 0)
+            ClearBuffers()
+            Color(1, 1, 1, 1)
+            Rectangle(size=(w, h), texture=label.texture)
+        fbo.draw()
+        px = fbo.pixels  # строки идут снизу вверх
+        points = [(x, y) for y in range(h) for x in range(w)
+                  if px[(y * w + x) * 4 + 3] > 70]
+        _dots[text, wrap] = points, w, h
+    return _dots[text, wrap]
+
+
+def paint(widget, text, color):
+    cell = dp(2.2)
+    wrap = max(40, int((widget.width - dp(16)) / cell))
+    widget.canvas.after.clear()
+    if not text:
+        return 0
+    points, w, h = text_dots(text, wrap)
+    left = widget.center_x - w * cell / 2
+    bottom = widget.center_y - h * cell / 2
+    flat = [v for x, y in points for v in (left + x * cell, bottom + y * cell)]
+    with widget.canvas.after:
+        Color(*color)
+        Point(points=flat, pointsize=cell * 0.48, texture=round_texture())
+    return h * cell
+
+
+class DotLabel(Widget):
+    def __init__(self, **kw):
+        super().__init__(size_hint_y=None, height=dp(44), **kw)
+        self.text = ""
+        self.bind(pos=self.draw, size=self.draw)
+
+    def show(self, text):
+        self.text = text
+        self.draw()
+
+    def draw(self, *_):
+        paint(self, self.text, (0.7, 0.7, 0.7, 1))
 
 
 class Dots(Widget):
@@ -114,17 +176,69 @@ class Dots(Widget):
 
 class Item(Button):
     def __init__(self, text, action, **kw):
-        super().__init__(text=text, size_hint_y=None, height=dp(56), opacity=0,
+        super().__init__(text="", size_hint_y=None, height=dp(56), opacity=0,
                          background_normal="", background_down="",
-                         background_color=BLACK, color=WHITE,
-                         halign="center", valign="middle", **kw)
-        self.bind(size=lambda w, s: setattr(w, "text_size", (s[0] - dp(24), s[1])))
-        self.bind(state=self.invert, on_release=lambda *_: action())
+                         background_color=BLACK, **kw)
+        self.caption = text
+        self.bind(pos=self.draw, size=self.draw, state=self.draw)
+        self.bind(on_release=lambda *_: action())
 
-    def invert(self, _, state):
-        down = state == "down"
+    def draw(self, *_):
+        down = self.state == "down"
         self.background_color = WHITE if down else (0.09, 0.09, 0.09, 1)
-        self.color = BLACK if down else WHITE
+        need = paint(self, self.caption, BLACK if down else WHITE) + dp(12)
+        if need > self.height:
+            self.height = need
+
+
+class Page:
+    """Страница с решением прямо внутри приложения (Android WebView)."""
+
+    def __init__(self):
+        self.web = None
+        self.opened = False
+
+    def open(self, url, bottom):
+        if platform != "android":
+            webbrowser.open(url)
+            return
+        from android.runnable import run_on_ui_thread
+        from jnius import autoclass
+        height = int(Window.height - bottom)
+        self.opened = True
+
+        @run_on_ui_thread
+        def show():
+            activity = autoclass("org.kivy.android.PythonActivity").mActivity
+            Params = autoclass("android.view.ViewGroup$LayoutParams")
+            self._remove()
+            web = autoclass("android.webkit.WebView")(activity)
+            settings = web.getSettings()
+            settings.setJavaScriptEnabled(True)
+            settings.setDomStorageEnabled(True)
+            settings.setBuiltInZoomControls(True)
+            settings.setDisplayZoomControls(False)
+            web.setWebViewClient(autoclass("android.webkit.WebViewClient")())
+            web.setFocusable(False)  # кнопка «назад» остаётся у приложения
+            web.loadUrl(url)
+            activity.addContentView(web, Params(-1, height))
+            self.web = web
+
+        show()
+
+    def _remove(self):
+        if self.web:
+            self.web.getParent().removeView(self.web)
+            self.web.destroy()
+            self.web = None
+
+    def close(self):
+        if not self.opened:
+            return False
+        from android.runnable import run_on_ui_thread
+        self.opened = False
+        run_on_ui_thread(self._remove)()
+        return True
 
 
 class GDZ(App):
@@ -134,6 +248,7 @@ class GDZ(App):
         Window.clearcolor = BLACK
         Window.bind(on_keyboard=self.on_key)
         self.history, self.cache, self.items = [], {}, []
+        self.page = Page()
         self.path, self.job, self.token = "/", None, 0
         root = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(8))
         root.add_widget(Dots())
@@ -143,7 +258,7 @@ class GDZ(App):
                                 foreground_color=WHITE, cursor_color=WHITE)
         self.search.bind(text=lambda *_: self.render())
         root.add_widget(self.search)
-        self.status = Label(size_hint_y=None, height=dp(26), color=(0.6, 0.6, 0.6, 1))
+        self.status = DotLabel()
         root.add_widget(self.status)
         self.box = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(6))
         self.box.bind(minimum_height=self.box.setter("height"))
@@ -152,10 +267,10 @@ class GDZ(App):
         root.add_widget(self.scroll)
         bar = BoxLayout(size_hint_y=None, height=dp(56), spacing=dp(6))
         for text, action in (("Назад", self.back),
-                             ("Открыть на сайте", lambda: open_url(SITE + self.path))):
+                             ("Главная", self.to_home),
+                             ("Страница", self.open_page)):
             button = Item(text, action)
             button.opacity = 1
-            button.invert(None, "normal")
             bar.add_widget(button)
         root.add_widget(bar)
         self.home()
@@ -178,7 +293,7 @@ class GDZ(App):
         self.scroll.scroll_y = 1
         query = self.search.text.lower()
         queue = iter([i for i in self.items if query in i[1].lower()])
-        self.status.text = ""
+        self.status.show("")
 
         def add_next(dt):
             # по одной кнопке за кадр-два: список не создаётся разом
@@ -187,7 +302,6 @@ class GDZ(App):
                 return False
             path, text = item
             widget = Item(text, lambda: self.go(path))
-            widget.invert(None, "normal")
             self.box.add_widget(widget)
             Animation(opacity=1, duration=0.35, t="out_quad").start(widget)
 
@@ -198,7 +312,7 @@ class GDZ(App):
         if path in self.cache:
             self.done(self.token, path, self.cache[path], remember)
             return
-        self.status.text = "Загрузка..."
+        self.status.show("Загрузка...")
         threading.Thread(target=self.load, args=(self.token, path, remember),
                          daemon=True).start()
 
@@ -216,15 +330,15 @@ class GDZ(App):
     @mainthread
     def fail(self, token):
         if token == self.token:
-            self.status.text = "Не загрузилось. Проверь интернет"
+            self.status.show("Нет связи с сайтом")
 
     @mainthread
     def done(self, token, path, items, remember):
         if token != self.token:
             return
-        self.status.text = ""
+        self.status.show("")
         if not items:  # дальше разделов нет: это страница с решением
-            open_url(SITE + path)
+            self.page.open(SITE + path, dp(76))
             return
         self.cache[path] = items
         if remember:
@@ -232,7 +346,19 @@ class GDZ(App):
         self.path = path
         self.show(items)
 
+    def open_page(self):
+        self.page.open(SITE + self.path, dp(76))
+
+    def to_home(self):
+        self.page.close()
+        self.history.clear()
+        self.home()
+
     def back(self):
+        self.token += 1
+        self.status.show("")
+        if self.page.close():
+            return
         if not self.history:
             return
         path = self.history.pop()
@@ -242,7 +368,7 @@ class GDZ(App):
             self.go(path, remember=False)
 
     def on_key(self, window, key, *args):
-        if key == 27 and self.history:
+        if key == 27 and (self.history or self.page.opened):
             self.back()
             return True
         return False
