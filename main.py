@@ -1,3 +1,4 @@
+import os
 import ssl
 import threading
 import webbrowser
@@ -7,6 +8,10 @@ from urllib.parse import urljoin, urlparse
 from urllib.request import Request, urlopen
 
 import certifi
+
+# чтобы обложки грузились по https на Android
+os.environ["SSL_CERT_FILE"] = certifi.where()
+
 from kivy.animation import Animation
 from kivy.app import App
 from kivy.clock import Clock, mainthread
@@ -17,6 +22,7 @@ from kivy.graphics import (ClearBuffers, ClearColor, Color, Ellipse, Fbo,
 from kivy.graphics.texture import Texture
 from kivy.metrics import dp
 from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.image import AsyncImage
 from kivy.uix.button import Button
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.textinput import TextInput
@@ -24,6 +30,7 @@ from kivy.uix.widget import Widget
 from kivy.utils import platform
 
 SITE = "https://gdz.ru"
+COVERS = {}  # путь книги -> адрес обложки
 BLACK, WHITE = (0, 0, 0, 1), (1, 1, 1, 1)
 FONT = {
     "Г": ("11111", "10000", "10000", "10000", "10000", "10000", "10000"),
@@ -36,9 +43,12 @@ class Links(HTMLParser):
     def __init__(self):
         super().__init__()
         self.found, self.href, self.text, self.title = [], None, [], ""
+        self.covers = {}
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
+        if tag == "img" and self.href and "/covers/" in (a.get("src") or ""):
+            self.covers.setdefault(self.href, a["src"])
         if tag == "a" and a.get("href"):
             self.href, self.text = a["href"], []
             self.title = a.get("title") or ""
@@ -56,6 +66,8 @@ class Links(HTMLParser):
 def children(path, html):
     parser = Links()
     parser.feed(html)
+    for href, src in parser.covers.items():
+        COVERS[urlparse(urljoin(SITE + path, href)).path] = urljoin(SITE, src)
     out = {}
     for href, text in parser.found:
         url = urlparse(urljoin(SITE + path, href))
@@ -117,14 +129,14 @@ def text_dots(text, wrap):
     return _dots[text, wrap]
 
 
-def paint(widget, text, color):
+def paint(widget, text, color, pad=0):
     cell = dp(2.2)
-    wrap = max(40, int((widget.width - dp(16)) / cell))
+    wrap = max(40, int((widget.width - pad - dp(16)) / cell))
     widget.canvas.after.clear()
     if not text:
         return 0
     points, w, h = text_dots(text, wrap)
-    left = widget.center_x - w * cell / 2
+    left = widget.center_x + pad / 2 - w * cell / 2
     bottom = widget.center_y - h * cell / 2
     flat = [v for x, y in points for v in (left + x * cell, bottom + y * cell)]
     with widget.canvas.after:
@@ -184,11 +196,16 @@ class Dots(Widget):
 
 
 class Item(Button):
-    def __init__(self, text, action, **kw):
+    def __init__(self, text, action, cover=None, **kw):
         super().__init__(text="", size_hint_y=None, height=dp(56), opacity=0,
                          background_normal="", background_down="",
                          background_color=BLACK, **kw)
         self.caption = text
+        self.cover = None
+        if cover:
+            self.cover = AsyncImage(source=cover, size=(dp(80), dp(110)))
+            self.add_widget(self.cover)
+            self.height = dp(122)
         # рисуем после раскладки, иначе кнопки наезжают друг на друга
         redraw = Clock.create_trigger(self.draw, -1)
         self.bind(pos=redraw, size=redraw, state=redraw)
@@ -197,8 +214,12 @@ class Item(Button):
     def draw(self, *_):
         down = self.state == "down"
         self.background_color = WHITE if down else (0.09, 0.09, 0.09, 1)
-        need = paint(self, self.caption, BLACK if down else WHITE) + dp(12)
-        height = max(dp(56), need)
+        pad = 0
+        if self.cover:
+            pad = dp(92)
+            self.cover.pos = (self.x + dp(6), self.center_y - dp(55))
+        need = paint(self, self.caption, BLACK if down else WHITE, pad) + dp(12)
+        height = max(dp(122 if self.cover else 56), need)
         if abs(height - self.height) > 1:
             self.height = height
 
@@ -342,7 +363,7 @@ class GDZ(App):
                     self.box.add_widget(more)
                 return False
             path, text = item
-            widget = Item(text, lambda: self.go(path))
+            widget = Item(text, lambda: self.go(path), cover=COVERS.get(path))
             self.box.add_widget(widget)
             Animation(opacity=1, duration=0.35, t="out_quad").start(widget)
 
