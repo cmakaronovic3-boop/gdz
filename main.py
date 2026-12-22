@@ -1,4 +1,5 @@
 import os
+import re
 import ssl
 import threading
 import webbrowser
@@ -86,6 +87,18 @@ def children(path, html):
         if parent not in near and p != parent:  # раздела нет: сама ссылка
             near[p] = t
     return list(near.items())
+
+
+def solutions(html):
+    """Картинки решения со страницы задания: (адрес, подпись)."""
+    found = {}
+    for tag in re.findall(r"<img[^>]+>", html):
+        src = re.search(r'src="([^"]*/attachments/images/tasks/[^"]+)"', tag)
+        if src:
+            alt = re.search(r'alt="([^"]*)"', tag)
+            caption = alt.group(1).split(", ")[-1] if alt else "Решение"
+            found.setdefault(urljoin(SITE, src.group(1)), caption)
+    return list(found.items())
 
 
 _dots, _round = {}, []
@@ -224,6 +237,26 @@ class Item(Button):
             self.height = height
 
 
+class Photo(AsyncImage):
+    """Фото решения по ширине экрана; нажатие открывает его для увеличения."""
+
+    def __init__(self, source, action, **kw):
+        super().__init__(source=source, size_hint_y=None, height=dp(240), **kw)
+        self.action = action
+        self.bind(width=self.fit, texture=self.fit)
+
+    def fit(self, *_):
+        if self.texture and self.texture.width:
+            self.height = self.width * self.texture.height / self.texture.width
+
+    def on_touch_up(self, touch):
+        moved = abs(touch.x - touch.ox) + abs(touch.y - touch.oy)
+        if self.collide_point(*touch.pos) and moved < dp(10):
+            self.action(self.source)
+            return True
+        return super().on_touch_up(touch)
+
+
 class Page:
     """Страница с решением прямо внутри приложения (Android WebView)."""
 
@@ -251,6 +284,8 @@ class Page:
             settings.setDomStorageEnabled(True)
             settings.setBuiltInZoomControls(True)
             settings.setDisplayZoomControls(False)
+            settings.setUseWideViewPort(True)
+            settings.setLoadWithOverviewMode(True)
             web.setWebViewClient(autoclass("android.webkit.WebViewClient")())
             web.setFocusable(False)  # кнопка «назад» остаётся у приложения
             web.loadUrl(url)
@@ -344,6 +379,14 @@ class GDZ(App):
             self.job.cancel()
         self.box.clear_widgets()
         self.scroll.scroll_y = 1
+        if self.items and self.items[0][0].startswith("http"):  # решение
+            self.status.show("Нажми на фото, чтобы увеличить")
+            for url, caption in self.items:
+                label = DotLabel()
+                self.box.add_widget(label)
+                label.show(caption)
+                self.box.add_widget(Photo(url, lambda u: self.page.open(u, dp(76))))
+            return
         found = self.matches()
         self.status.show("" if found else "Ничего не найдено")
         self.add_batch(found)
@@ -383,7 +426,8 @@ class GDZ(App):
             request = Request(SITE + path, headers={"User-Agent": "Mozilla/5.0 (Android)"})
             context = ssl.create_default_context(cafile=certifi.where())
             with urlopen(request, timeout=15, context=context) as response:
-                items = children(path, response.read().decode("utf-8", "replace"))
+                html = response.read().decode("utf-8", "replace")
+            items = (path.count("/") >= 5 and solutions(html)) or children(path, html)
         except Exception:
             self.fail(token)
             return
